@@ -407,8 +407,12 @@ class OpenAIFullDuplexConnection:
             update_input = event.session.audio.input if event.session.audio else None
             if audio_input is None:
                 settings = None
-            elif transcription_only:
+            elif transcription_only or self._transcriber is None:
                 settings = None
+                transcription_updated = update_input is not None and "transcription" in update_input.model_fields_set
+                # Leaving transcription-only mode must not implicitly enable conversation captions.
+                if self._transcription_mode and not transcription_only and not transcription_updated:
+                    audio_input.transcription = None
                 # The streaming transcription worker honors only language and prompt.
                 transcription = audio_input.transcription
                 if transcription is not None:
@@ -420,8 +424,6 @@ class OpenAIFullDuplexConnection:
                 if update_input is not None and "transcription" in update_input.model_fields_set:
                     settings = None
                     if update_input.transcription is not None:
-                        if self._transcriber is None:
-                            raise ValueError("Same-model input transcription is unavailable")
                         values = update_input.transcription.model_dump(exclude_none=True)
                         values.setdefault("model", self.model_name)
                         try:
@@ -823,6 +825,10 @@ class OpenAIFullDuplexConnection:
                 self._enqueue_transcription(item)
             elif settings is not None and recording is not None:
                 await self._schedule_recognition(item, recording, settings)
+            elif self._transcriber is None:
+                audio_input = s.config.audio.input if s.config.audio else None
+                if audio_input is not None and audio_input.transcription is not None:
+                    self._enqueue_transcription(item)
             return item
         finally:
             self._reset_turn_detection()
@@ -869,7 +875,7 @@ class OpenAIFullDuplexConnection:
             transcription_only = (
                 session_type == "transcription" if session_type is not None else self._transcription_mode
             )
-            if not transcription_only and values is not None:
+            if not transcription_only and self._transcriber is not None and values is not None:
                 # Check before SDK parsing discards unknown conversation options.
                 values = TranscriptionSettings.model_validate({"model": self.model_name, **values}).model_dump(
                     exclude_none=True
