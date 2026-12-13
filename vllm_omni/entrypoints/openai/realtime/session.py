@@ -104,6 +104,8 @@ class AudioFullDuplexSessionState:
     # Private source identities survive transcript replacement, not deletion/ID reuse.
     source_tokens: dict[str, object] = field(default_factory=dict)
     response_sources: dict[str, object] = field(default_factory=dict)
+    # Ordinary calls can also carry a source token, but their results still append.
+    targeted_call_item_ids: set[str] = field(default_factory=set)
     item_in_progress: dict[str, bool] = field(default_factory=dict)
     pending_truncations_ms: dict[str, types.ConversationItemTruncateEvent] = field(default_factory=dict)
 
@@ -202,6 +204,31 @@ class AudioFullDuplexSessionState:
                     calls.add(item.call_id)
         return selected
 
+    def _turn_end_id(self, index: int) -> str:
+        # Unlike targeted_context, placement stops at the very next user.
+        while index + 1 < len(self.items) and getattr(self.items[index + 1], "role", None) != "user":
+            index += 1
+        return self.items[index].id
+
+    def targeted_turn_end(self, item_id: str, source: object | None) -> str:
+        index = self.find_item_index(item_id)
+        if (
+            index is None
+            or index < self._model_context_start_index()
+            or source is None
+            or self.source_tokens.get(item_id) is not source
+        ):
+            raise ValueError("Target recording is no longer in the retained model context")
+        return self._turn_end_id(index)
+
+    def tool_result_predecessor(self, call_id: str) -> str | None:
+        # Anchor on the retained call, not a possibly deleted or reused recording ID.
+        for index in range(len(self.items) - 1, -1, -1):
+            item = self.items[index]
+            if item.type == "function_call" and item.call_id == call_id:
+                return self._turn_end_id(index) if item.id in self.targeted_call_item_ids else None
+        return None
+
     def insert_item(self, item: Any, previous_item_id: str | None = None) -> int:
         if item.id is not None:
             existing_idx = self.find_item_index(item.id)
@@ -261,6 +288,7 @@ class AudioFullDuplexSessionState:
     def _clear_item_metadata(self, item_id: str) -> None:
         self.source_tokens.pop(item_id, None)
         self.response_sources.pop(item_id, None)
+        self.targeted_call_item_ids.discard(item_id)
         self.item_duration_ms.pop(item_id, None)
         self.item_token_ids.pop(item_id, None)
         self.item_in_progress.pop(item_id, None)

@@ -1595,7 +1595,11 @@ class OpenAIFullDuplexConnection:
         )
 
     async def _run_response_inner(self, response_id, response, s, active, engine_input: EngineInput):
-        previous_item_id = s.items[-1].id if s.items else None
+        targeted = response.input_item_id is not None
+        if targeted:
+            previous_item_id = s.targeted_turn_end(response.input_item_id, response.source_token)
+        else:
+            previous_item_id = s.items[-1].id if s.items else None
         modalities = response.modalities
         is_audio = "audio" in modalities
         tools, tool_choice = response.tools, response.tool_choice
@@ -1631,15 +1635,7 @@ class OpenAIFullDuplexConnection:
             content=[],
         )
 
-        try:
-            s.insert_item(item_obj, previous_item_id=previous_item_id or "root")
-        except ValueError:
-            logger.warning(
-                "[realtime] previous item '%s' vanished while starting response %s; appending instead",
-                previous_item_id,
-                response_id,
-            )
-            s.insert_item(item_obj)
+        s.insert_item(item_obj, previous_item_id=previous_item_id)
         s.item_in_progress[item_id] = True
         if response.source_token is not None:
             s.response_sources[item_id] = response.source_token
@@ -2023,24 +2019,24 @@ class OpenAIFullDuplexConnection:
             and bool(pending_tool_calls)
         )
 
+        position = s.find_item_index(item_id)
+        if targeted and (position is None or s.response_sources.get(item_id) is not response.source_token):
+            if cancelled:
+                await self._finish_cancelled_response(s, response_id, response, active)
+                return
+            raise ValueError("Targeted response placeholder was deleted")
+
         chain_after = previous_item_id
-        if s.find_item_index(item_id) is not None:
-            # Captured before remove_item below, whose own cleanup pops
-            # pending_truncations_ms as part of deleting the item -- reading
-            # it only after (as the item_in_progress.pop block used to)
-            # would silently lose a truncate that arrived while this
-            # response was still in progress and later turned out to be
-            # tool-call-only (drop_message_item), with no ack or error ever
-            # sent back to the client.
-            pending_event = s.pending_truncations_ms.get(item_id)
+        dropped_truncation = None
+        if position is not None:
+            # A commit or deletion can change the predecessor during streaming.
+            previous_item_id = s.items[position - 1].id if position else None
             if drop_message_item:
+                # Save the request before removal clears metadata. Don't yield
+                # between removing the placeholder and inserting its first call.
+                dropped_truncation = s.pending_truncations_ms.get(item_id)
+                chain_after = previous_item_id
                 s.remove_item(item_id)
-                if pending_event is not None:
-                    await self._send_error(
-                        f"Item '{item_id}' produced no message content to truncate",
-                        "invalid_request_error",
-                        event_id=pending_event.event_id,
-                    )
             else:
                 s.replace_item(history_item)
                 if item_obj.id:
@@ -2063,15 +2059,42 @@ class OpenAIFullDuplexConnection:
             # a truncate arriving from here on goes straight through
             # _handle_item_truncate's normal, non-deferred path.
             s.item_in_progress.pop(item_id, None)
-            if not drop_message_item and pending_event is not None:
+            pending_event = s.pending_truncations_ms.get(item_id)
+            if pending_event is not None:
                 await self._do_item_truncate(pending_event)
 
-        # Function calls aren't subject to the truncate-race protection the
-        # message item needed above -- per spec only assistant message items
-        # can ever be truncated, so there's no client action that could race
-        # ahead and remove one of these before we get here.
         function_call_items: list[types.RealtimeConversationItemFunctionCall] = []
         for entry in pending_tool_calls.values():
+            fc_item = types.RealtimeConversationItemFunctionCall(
+                type="function_call",
+                id=entry["item_id"],
+                call_id=entry["call_id"],
+                name=entry["name"] or "",
+                arguments=entry["arguments"],
+                status="completed" if not cancelled and not limit_reached else "incomplete",
+            )
+            # Link the first call synchronously when dropping the placeholder.
+            # Across awaits, a deleted chain item must not be replaced by an ID reuse.
+            follows_generated_item = not drop_message_item or bool(function_call_items)
+            if targeted and follows_generated_item and s.response_sources.get(chain_after) is not response.source_token:
+                raise ValueError("Targeted response chain was deleted")
+            try:
+                pos = s.insert_item(fc_item, previous_item_id=chain_after or "root")
+                call_previous_id = s.items[pos - 1].id if pos else None
+                if response.source_token is not None:
+                    s.response_sources[fc_item.id] = response.source_token
+                if targeted:
+                    # Clients can return a result as soon as arguments.done is sent.
+                    s.targeted_call_item_ids.add(fc_item.id)
+            finally:
+                # The truncate still needs a reply if the call exceeds capacity.
+                if dropped_truncation is not None:
+                    await self._send_error(
+                        f"Item '{item_id}' produced no message content to truncate",
+                        "invalid_request_error",
+                        event_id=dropped_truncation.event_id,
+                    )
+                    dropped_truncation = None
             await self._send_event(
                 types.ResponseFunctionCallArgumentsDoneEvent(
                     event_id=_gen_id("evt"),
@@ -2084,14 +2107,6 @@ class OpenAIFullDuplexConnection:
                     arguments=entry["arguments"],
                 )
             )
-            fc_item = types.RealtimeConversationItemFunctionCall(
-                type="function_call",
-                id=entry["item_id"],
-                call_id=entry["call_id"],
-                name=entry["name"] or "",
-                arguments=entry["arguments"],
-                status="completed" if not cancelled and not limit_reached else "incomplete",
-            )
             await self._send_event(
                 types.ResponseOutputItemDoneEvent(
                     event_id=_gen_id("evt"),
@@ -2101,10 +2116,7 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            s.insert_item(fc_item, previous_item_id=chain_after or "root")
-            if response.source_token is not None:
-                s.response_sources[fc_item.id] = response.source_token
-            await self._send_conversation_item_added_and_done(fc_item, chain_after)
+            await self._send_conversation_item_added_and_done(fc_item, call_previous_id)
             chain_after = fc_item.id
             function_call_items.append(fc_item)
 
@@ -2231,7 +2243,10 @@ class OpenAIFullDuplexConnection:
         try:
             self._validate_input_item(item)
             s = self.session
-            pos = s.insert_item(item, event.previous_item_id)
+            previous_item_id = event.previous_item_id
+            if previous_item_id is None and item.type == "function_call_output":
+                previous_item_id = s.tool_result_predecessor(item.call_id)
+            pos = s.insert_item(item, previous_item_id)
         except ValueError as e:
             await self._send_error(str(e), "invalid_request_error", event_id=event.event_id)
             return
