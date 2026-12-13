@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -29,12 +29,17 @@ from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
 from vllm.sampling_params import SamplingParams
 
+from tests.helpers.serving_chat import make_text_omni_output
 from vllm_omni.engine.duplex.turn_detection import (
     ServerTurnDetector,
     TurnDetectionConfig,
     TurnDetectionResult,
 )
-from vllm_omni.entrypoints.openai.realtime.connection import OpenAIFullDuplexConnection
+from vllm_omni.entrypoints.duplex.openai import OpenAIRealtimeHandler
+from vllm_omni.entrypoints.openai.api_server import _init_transcription_services
+from vllm_omni.entrypoints.openai.realtime.connection import OpenAIFullDuplexConnection, _parse_client_event
+from vllm_omni.entrypoints.transcription import SameModelTranscriber, TranscriptionStage, resolve_transcription_stage
+from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import Qwen2_5OmniForConditionalGeneration
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -50,25 +55,42 @@ class _FakeWebSocket:
 class _InboundFakeWebSocket(_FakeWebSocket):
     """Feeds scripted client frames to ``handle_connection``'s read loop.
 
-    Once the scripted frames are exhausted the socket stays open until
-    ``disconnect_event`` is set, then raises ``WebSocketDisconnect`` — the
-    client choosing when to hang up while the session is otherwise idle.
+    Stay connected after the last frame until the test observes its reply.
     """
 
-    def __init__(self, incoming_messages: list[str], disconnect_event: asyncio.Event | None = None) -> None:
+    def __init__(self, incoming_messages: list[str]) -> None:
         super().__init__()
-        self.incoming_messages = list(incoming_messages)
-        self.disconnect_event = disconnect_event
+        self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        for message in incoming_messages:
+            self.incoming.put_nowait(message)
+        self.sent = asyncio.Event()
+
+    async def send_text(self, message: str) -> None:
+        await super().send_text(message)
+        self.sent.set()
+
+    async def wait_for_event(self, event_type: str, count: int = 1) -> None:
+        while len(_events_of_type(self, event_type)) < count:
+            self.sent.clear()
+            await asyncio.wait_for(self.sent.wait(), timeout=5)
+
+    @asynccontextmanager
+    async def connected(self, serve):
+        task = asyncio.create_task(serve)
+        try:
+            yield
+        finally:
+            self.incoming.put_nowait(None)
+            await asyncio.wait_for(task, timeout=5)
 
     async def accept(self) -> None:
         pass
 
     async def receive_text(self) -> str:
-        if self.incoming_messages:
-            return self.incoming_messages.pop(0)
-        if self.disconnect_event is not None:
-            await self.disconnect_event.wait()
-        raise WebSocketDisconnect()
+        message = await self.incoming.get()
+        if message is None:
+            raise WebSocketDisconnect()
+        return message
 
 
 class _FakeTurnDetector(ServerTurnDetector):
@@ -97,35 +119,39 @@ class _TranscribingEngine(SimpleNamespace):
         )
         self.text_chunks = list(text_chunks)
 
-    def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
-        chunks = self.text_chunks
-
-        async def _stream():
-            for chunk in chunks:
-                yield SimpleNamespace(outputs=[SimpleNamespace(text=chunk)])
-
-        return _stream()
+    async def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
+        for index, chunk in enumerate(self.text_chunks, start=1):
+            reason = "stop" if index == len(self.text_chunks) else None
+            yield make_text_omni_output(request_id=request_id, text=chunk, finish_reason=reason)
 
 
-class _TranscriptionConnection(OpenAIFullDuplexConnection):
-    """Stub only the chat prompt build; the transcription path owns the rest."""
+def _chat_handler():
+    instructions = []
 
-    async def _build_full_prompt(self, tools=None, *, instructions=None, items=None, **_kwargs):
-        if instructions is not None:
-            self.transcription_instructions.append(instructions)
-        return {"prompt": "transcription-input"}
+    async def preprocess_chat(request, messages, **kwargs):
+        if messages and messages[0]["role"] == "system":
+            instructions.append(messages[0]["content"])
+        return messages, [{"prompt_token_ids": [1, 2]}]
+
+    return SimpleNamespace(
+        renderer=SimpleNamespace(get_tokenizer=lambda: object()),
+        chat_template=None,
+        chat_template_content_format="auto",
+        _effective_chat_template_kwargs=lambda request: {},
+        _preprocess_chat=preprocess_chat,
+        _fix_audio_stream_output_kinds=lambda params, modalities: params,
+        instructions=instructions,
+    )
 
 
-def _make_connection(websocket: _FakeWebSocket, engine) -> _TranscriptionConnection:
-    chat_handler = SimpleNamespace(renderer=SimpleNamespace(get_tokenizer=lambda: object()))
-    connection = _TranscriptionConnection(
+def _make_connection(websocket: _FakeWebSocket, engine) -> OpenAIFullDuplexConnection:
+    engine.model_config.hf_config = SimpleNamespace()
+    return OpenAIFullDuplexConnection(
         websocket=websocket,
         engine=engine,
         model_name="test-model",
-        chat_handler=chat_handler,
+        chat_handler=_chat_handler(),
     )
-    connection.transcription_instructions = []
-    return connection
 
 
 def _transcription_update() -> str:
@@ -158,36 +184,25 @@ def _events_of_type(websocket: _FakeWebSocket, event_type: str) -> list[dict]:
     return [e for e in _sent_events(websocket) if e.get("type") == event_type]
 
 
-async def _wait_for(predicate, timeout: float = 5.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        await asyncio.sleep(0.01)
-    return bool(predicate())
-
-
 @pytest.mark.asyncio
-async def test_transcription_session_over_wire() -> None:
+@pytest.mark.parametrize("native_available", [False, True])
+async def test_transcription_session_over_wire(mocker, native_available) -> None:
     """The full loop: update, append, commit, stream, complete, disconnect."""
-    hold = asyncio.Event()
     websocket = _InboundFakeWebSocket(
         [
             _transcription_update(),
             _audio_append(b"\x01\x02" * 100),
             json.dumps({"type": "input_audio_buffer.commit"}),
         ],
-        disconnect_event=hold,
     )
     connection = _make_connection(websocket, _TranscribingEngine(["hello ", "world"]))
-    conn_task = asyncio.create_task(connection.handle_connection())
+    if native_available:
+        connection._transcriber = mocker.Mock(spec=SameModelTranscriber)
+    async with websocket.connected(connection.handle_connection()):
+        await websocket.wait_for_event("conversation.item.input_audio_transcription.completed")
 
-    assert await _wait_for(
-        lambda: bool(_events_of_type(websocket, "conversation.item.input_audio_transcription.completed"))
-    ), f"transcription never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
-    hold.set()
-    await asyncio.wait_for(conn_task, timeout=5.0)
-
+    if native_available:
+        connection._transcriber.transcribe_pcm.assert_not_awaited()
     events = _sent_events(websocket)
     event_types = [e["type"] for e in events]
     # The update was accepted — the normalized session type validates.
@@ -209,7 +224,6 @@ async def test_transcription_session_over_wire() -> None:
 @pytest.mark.asyncio
 async def test_transcription_session_turn_detection_null_disables_vad() -> None:
     """An explicit ``turn_detection: null`` update disables server VAD."""
-    hold = asyncio.Event()
     websocket = _InboundFakeWebSocket(
         [
             json.dumps(
@@ -231,16 +245,10 @@ async def test_transcription_session_turn_detection_null_disables_vad() -> None:
                 }
             ),
         ],
-        disconnect_event=hold,
     )
     connection = _make_connection(websocket, _TranscribingEngine([]))
-    conn_task = asyncio.create_task(connection.handle_connection())
-
-    assert await _wait_for(lambda: len(_events_of_type(websocket, "session.updated")) == 2), (
-        f"session updates never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
-    )
-    hold.set()
-    await asyncio.wait_for(conn_task, timeout=5.0)
+    async with websocket.connected(connection.handle_connection()):
+        await websocket.wait_for_event("session.updated", count=2)
 
     updates = _events_of_type(websocket, "session.updated")
     assert len(updates) == 2
@@ -282,8 +290,10 @@ async def test_realtime_session_transcribes_committed_audio() -> None:
 
     connection.session.input_audio_buffer.extend(b"\x01\x02" * 100)
     await connection._handle_audio_commit(types.InputAudioBufferCommitEvent(type="input_audio_buffer.commit"))
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
+    try:
+        await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
+    finally:
+        await connection._cancel_active_transcription()
 
     completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
     assert len(completed) == 1
@@ -291,64 +301,203 @@ async def test_realtime_session_transcribes_committed_audio() -> None:
     completed_event = types.ConversationItemInputAudioTranscriptionCompletedEvent.model_validate(completed[0])
     assert completed_event.usage.type == "duration"
     assert completed_event.usage.seconds == pytest.approx(200 / (2 * 24000))
-    assert "The language is en." in connection.transcription_instructions[-1]
-    assert "Context: board meeting" in connection.transcription_instructions[-1]
+    assert "The language is en." in connection.chat_handler.instructions[-1]
+    assert "Context: board meeting" in connection.chat_handler.instructions[-1]
 
     # A realtime session keeps its normal response path alongside input ASR.
-    submitted: list[dict] = []
+    async def generate(**request):
+        yield make_text_omni_output(text="answer", finish_reason="stop")
 
-    async def _run_response(_response_id, _response, engine_input):
-        submitted.append(engine_input)
-        connection.session.active_response = None
-
-    async def _no_preflight(_response):
-        return []
-
-    connection._run_response = _run_response
-    connection._truncate_prompt_items = _no_preflight
+    connection.engine.generate = generate
+    connection.engine.model_config.max_model_len = 4096
     await connection._handle_response_create(
-        types.ResponseCreateEvent(type="response.create", event_id="evt-response", response=None)
+        types.ResponseCreateEvent.model_validate(
+            {"type": "response.create", "response": {"output_modalities": ["text"]}}
+        )
     )
     assert connection._response_task is not None
     await asyncio.wait_for(connection._response_task, timeout=5.0)
-    assert submitted == [{"prompt": "transcription-input"}]
     assert _events_of_type(websocket, "response.created")
+    (done,) = _events_of_type(websocket, "response.done")
+    assert done["response"]["status"] == "completed"
+    assert connection.session.items[-1].content[0].text == "answer"
 
 
 @pytest.mark.asyncio
-async def test_realtime_transcription_and_response_complete_concurrently(monkeypatch) -> None:
+@pytest.mark.parametrize("flat", [False, True], ids=["nested", "flat"])
+async def test_realtime_generic_transcription_wire_updates(flat: bool, mocker) -> None:
+    engine = _TranscribingEngine(["hello"])
+    engine.model_config.hf_config = SimpleNamespace()
+    engine.output_modalities = ["text", "audio"]
+    engine._compute_final_output_stage_ids = lambda modalities: [0]
+    engine.engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(is_comprehension=True, final_output=True, final_output_type="text")],
+        stage_vllm_configs=[SimpleNamespace(model_config=engine.model_config)],
+    )
+    resolve = mocker.patch(
+        "vllm.model_executor.model_loader.get_model_cls", return_value=Qwen2_5OmniForConditionalGeneration
+    )
+    engine.transcription_stage = resolve_transcription_stage(engine)
+    resolve.assert_called_once_with(engine.model_config)
+    assert engine.transcription_stage is None
+    paths = [SimpleNamespace(name="test-model")]
+    state = SimpleNamespace(
+        supported_tasks=("generate",),
+        engine_client=engine,
+        openai_serving_models=SimpleNamespace(base_model_paths=paths),
+        openai_serving_chat=_chat_handler(),
+    )
+    _init_transcription_services(engine, state, SimpleNamespace(), paths, None)
+    assert state.openai_serving_transcription is state.same_model_transcriber is None
+
+    def transcription_fields(value):
+        return {"input_audio_transcription": value} if flat else {"audio": {"input": {"transcription": value}}}
+
+    options = {
+        "model": "whisper-1",
+        "language": "en",
+        "prompt": "board meeting",
+        "delay": "low",
+        "keywords": ["budget"],
+        "languages": ["en"],
+    }
+    commit = json.dumps({"type": "input_audio_buffer.commit"})
+    websocket = _InboundFakeWebSocket(
+        [
+            _realtime_update(**transcription_fields(options)),
+            _realtime_update(instructions="Be brief"),
+            _realtime_update(**transcription_fields({"language": "de"})),
+            _audio_append(b"\x01\x02" * 100),
+            commit,
+            _realtime_update(**transcription_fields(None)),
+            _audio_append(b"\x03\x04" * 100),
+            commit,
+        ]
+    )
+    websocket.app = SimpleNamespace(state=state)
+    websocket.query_params = {"model": "test-model"}
+    handler = OpenAIRealtimeHandler.from_engine_client(engine)
+    async with websocket.connected(handler.handle_websocket(websocket)):
+        await websocket.wait_for_event("input_audio_buffer.committed", count=2)
+        await websocket.wait_for_event("conversation.item.input_audio_transcription.completed")
+    updates = _events_of_type(websocket, "session.updated")
+    assert len(updates) == 4
+    for event, language in zip(updates[:3], ("en", "en", "de"), strict=True):
+        assert event["session"]["type"] == "realtime"
+        assert event["session"]["audio"]["input"]["transcription"] == {
+            "model": "test-model",
+            "language": language,
+            "prompt": "board meeting",
+        }
+    assert "transcription" not in updates[-1]["session"]["audio"]["input"]
+    assert not _events_of_type(websocket, "error")
+    first, second = _events_of_type(websocket, "input_audio_buffer.committed")
+    assert first["item_id"] != second["item_id"]
+    [completed] = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+    assert completed["item_id"] == first["item_id"]
+    assert completed["transcript"] == "hello"
+    (instructions,) = state.openai_serving_chat.instructions
+    assert "The language is de." in instructions
+    assert "Context: board meeting" in instructions
+
+
+def _native_caption_connection(websocket, mocker):
+    engine = _TranscribingEngine([])
+    engine.renderer = mocker.Mock()
+    model = mocker.Mock(supported_languages={"en": "English"})
+    connection = _make_connection(websocket, engine)
+    stage = TranscriptionStage(0, engine.model_config, model)
+    connection._transcriber = SameModelTranscriber(engine, stage, {"test-model"})
+    return connection
+
+
+def _realtime_update(**fields):
+    return json.dumps({"type": "session.update", "session": {"type": "realtime", **fields}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid,code",
+    [
+        ({"input_audio_transcription": {"model": "other"}}, "invalid_request_error"),
+        ({"audio": {"input": {"transcription": {"language": "xx"}}}}, "invalid_request_error"),
+        ({"input_audio_transcription": {"delay": "low"}}, "invalid_event"),
+        ({"audio": {"input": {"transcription": {}}}, "input_audio_transcription": None}, "invalid_event"),
+    ],
+)
+async def test_native_caption_rejection_keeps_the_accepted_session(mocker, invalid, code):
+    accepted = {"language": "en", "prompt": "names"}
+    websocket = _InboundFakeWebSocket(
+        [
+            _realtime_update(input_audio_transcription=accepted, instructions="original"),
+            _realtime_update(**invalid, instructions="rejected"),
+            _audio_append(b"AB" * 240),
+            json.dumps({"type": "input_audio_buffer.commit"}),
+        ]
+    )
+    connection = _native_caption_connection(websocket, mocker)
+    recognize = mocker.patch.object(connection._transcriber, "transcribe_pcm", return_value="hello")
+    async with websocket.connected(connection.handle_connection()):
+        await websocket.wait_for_event("conversation.item.input_audio_transcription.completed")
+
+    (error,) = _events_of_type(websocket, "error")
+    assert error["error"]["code"] == code
+    (ack,) = _events_of_type(websocket, "session.updated")
+    assert connection.session.config.instructions == "original"
+    recognize.assert_awaited_once()
+    settings = recognize.await_args.args[2].model_dump()
+    assert settings == ack["session"]["audio"]["input"]["transcription"] == {"model": "test-model", **accepted}
+
+
+@pytest.mark.asyncio
+async def test_native_caption_updates_replace_only_the_transcription_specification(mocker):
+    websocket = _InboundFakeWebSocket(
+        [
+            _realtime_update(input_audio_transcription={"prompt": "names"}),
+            _realtime_update(instructions="Answer briefly"),
+            _realtime_update(input_audio_transcription={"language": "en"}),
+            _realtime_update(input_audio_transcription=None),
+        ]
+    )
+    connection = _native_caption_connection(websocket, mocker)
+    async with websocket.connected(connection.handle_connection()):
+        await websocket.wait_for_event("session.updated", count=4)
+
+    assert not _events_of_type(websocket, "error")
+    sessions = [event["session"] for event in _events_of_type(websocket, "session.updated")]
+    assert all(session["type"] == "realtime" for session in sessions)
+    assert sessions[-1]["instructions"] == "Answer briefly"
+    assert [session["audio"]["input"].get("transcription") for session in sessions] == [
+        {"model": "test-model", "prompt": "names"},
+        {"model": "test-model", "prompt": "names"},
+        {"model": "test-model", "language": "en"},
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_realtime_transcription_and_response_complete_concurrently() -> None:
     """ASR and a VAD-triggered response run at the same time and both finish."""
     release_asr = asyncio.Event()
     asr_started = asyncio.Event()
-    response_done = asyncio.Event()
-    response_inputs: list[dict] = []
 
-    async def _inline_to_thread(func, /, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
-
-    class _HeldASREngine(SimpleNamespace):
-        def __init__(self) -> None:
-            super().__init__(
-                model_config=SimpleNamespace(max_model_len=100),
-                default_sampling_params_list=[SamplingParams()],
-            )
-
-        def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
+    async def generate(*, request_id, **kwargs):
+        if request_id.startswith("transcription"):
             asr_started.set()
-
-            async def _stream():
-                await release_asr.wait()
-                yield SimpleNamespace(outputs=[SimpleNamespace(text="hello")])
-
-            return _stream()
+            await release_asr.wait()
+            yield make_text_omni_output(text="hello", finish_reason="stop")
+        else:
+            yield make_text_omni_output(text="answer", finish_reason="stop")
 
     websocket = _FakeWebSocket()
-    connection = _make_connection(websocket, _HeldASREngine())
+    engine = _TranscribingEngine([])
+    engine.model_config.max_model_len = 4096
+    engine.generate = generate
+    connection = _make_connection(websocket, engine)
     session = types.RealtimeSessionCreateRequest.model_validate(
         {
             "type": "realtime",
+            "output_modalities": ["text"],
             "audio": {
                 "input": {
                     "transcription": {"language": "en"},
@@ -370,36 +519,19 @@ async def test_realtime_transcription_and_response_complete_concurrently(monkeyp
         ]
     )
 
-    async def _run_response(_response_id, _response, engine_input):
-        response_inputs.append(engine_input)
-        response_done.set()
-        connection.session.active_response = None
-
-    async def _no_preflight(_response):
-        return []
-
-    connection._run_response = _run_response
-    connection._truncate_prompt_items = _no_preflight
-
-    await connection._handle_audio_append(
-        types.InputAudioBufferAppendEvent(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
-        )
-    )
-
-    assert await _wait_for(lambda: asr_started.is_set() and response_done.is_set()), (
-        f"ASR and response did not overlap; got: {[e.get('type') for e in _sent_events(websocket)]}"
-    )
-    assert connection._response_task is not None
-    await asyncio.wait_for(connection._response_task, timeout=5.0)
-    assert response_inputs == [{"prompt": "transcription-input"}]
-    assert _events_of_type(websocket, "response.created")
-    assert not _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
-
-    release_asr.set()
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
+    try:
+        await connection._dispatch_event(_parse_client_event(_audio_append(b"\x01\x02" * 100)))
+        await asyncio.wait_for(asr_started.wait(), timeout=5)
+        assert connection._response_task is not None
+        await asyncio.wait_for(connection._response_task, timeout=5.0)
+        (done,) = _events_of_type(websocket, "response.done")
+        assert done["response"]["status"] == "completed"
+        assert connection.session.items[-1].content[0].text == "answer"
+        assert not _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+        release_asr.set()
+        await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
+    finally:
+        await connection._cleanup()
 
     completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
     assert len(completed) == 1
@@ -447,7 +579,6 @@ async def test_rejected_update_keeps_live_mode_and_knobs() -> None:
     type and replacement ASR knobs; the following committed turn still
     transcribes with the original settings.
     """
-    hold = asyncio.Event()
     rejected_update = json.dumps(
         {
             "type": "session.update",
@@ -465,16 +596,10 @@ async def test_rejected_update_keeps_live_mode_and_knobs() -> None:
             _audio_append(b"\x01\x02" * 100),
             json.dumps({"type": "input_audio_buffer.commit"}),
         ],
-        disconnect_event=hold,
     )
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
-    conn_task = asyncio.create_task(connection.handle_connection())
-
-    assert await _wait_for(
-        lambda: bool(_events_of_type(websocket, "conversation.item.input_audio_transcription.completed"))
-    ), f"transcription never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
-    hold.set()
-    await asyncio.wait_for(conn_task, timeout=5.0)
+    async with websocket.connected(connection.handle_connection()):
+        await websocket.wait_for_event("conversation.item.input_audio_transcription.completed")
 
     # The second update was rejected, not silently applied.
     errors = _events_of_type(websocket, "error")
@@ -486,7 +611,7 @@ async def test_rejected_update_keeps_live_mode_and_knobs() -> None:
     assert transcription is not None
     assert transcription.language == "en"
     assert transcription.prompt == "board meeting"
-    instructions = connection.transcription_instructions[-1]
+    instructions = connection.chat_handler.instructions[-1]
     assert "The language is en." in instructions
     assert "Context: board meeting" in instructions
     assert "fr" not in instructions
@@ -496,7 +621,6 @@ async def test_rejected_update_keeps_live_mode_and_knobs() -> None:
 @pytest.mark.asyncio
 async def test_partial_transcription_update_preserves_asr_options() -> None:
     """An unrelated transcription update keeps the existing language and prompt."""
-    hold = asyncio.Event()
     partial_update = json.dumps(
         {
             "type": "session.update",
@@ -510,23 +634,17 @@ async def test_partial_transcription_update_preserves_asr_options() -> None:
             _audio_append(b"\x01\x02" * 100),
             json.dumps({"type": "input_audio_buffer.commit"}),
         ],
-        disconnect_event=hold,
     )
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
-    conn_task = asyncio.create_task(connection.handle_connection())
-
-    assert await _wait_for(
-        lambda: bool(_events_of_type(websocket, "conversation.item.input_audio_transcription.completed"))
-    ), f"transcription never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
-    hold.set()
-    await asyncio.wait_for(conn_task, timeout=5.0)
+    async with websocket.connected(connection.handle_connection()):
+        await websocket.wait_for_event("conversation.item.input_audio_transcription.completed")
 
     assert not _events_of_type(websocket, "error")
     transcription = connection.session.config.audio.input.transcription
     assert transcription is not None
     assert transcription.language == "en"
     assert transcription.prompt == "board meeting"
-    instructions = connection.transcription_instructions[-1]
+    instructions = connection.chat_handler.instructions[-1]
     assert "The language is en." in instructions
     assert "Context: board meeting" in instructions
 
@@ -540,7 +658,7 @@ async def test_read_loop_stays_live_during_asr_and_abort_on_disconnect() -> None
     ``input_audio_buffer.clear``, and the disconnect must abort the
     in-flight request exactly once and stop the worker.
     """
-    hold = asyncio.Event()
+    started = asyncio.Event()
     release_asr = asyncio.Event()
     aborted: list[str] = []
 
@@ -553,6 +671,7 @@ async def test_read_loop_stays_live_during_asr_and_abort_on_disconnect() -> None
 
         def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
             async def _stream():
+                started.set()
                 await release_asr.wait()
                 yield SimpleNamespace(outputs=[SimpleNamespace(text="too late")])
 
@@ -566,28 +685,38 @@ async def test_read_loop_stays_live_during_asr_and_abort_on_disconnect() -> None
             _transcription_update(),
             _audio_append(b"\x01\x02" * 100),
             json.dumps({"type": "input_audio_buffer.commit"}),
-            json.dumps({"type": "input_audio_buffer.clear"}),
         ],
-        disconnect_event=hold,
     )
     connection = _make_connection(websocket, _HeldEngine())
-    conn_task = asyncio.create_task(connection.handle_connection())
-
-    # The clear is served while the first ASR is still held — the read loop
-    # did not block on the generator.
-    assert await _wait_for(lambda: bool(_events_of_type(websocket, "input_audio_buffer.cleared"))), (
-        "the read loop stayed blocked on the ASR: input_audio_buffer.clear was never served"
-    )
-    assert not _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
-
-    # Disconnect while the ASR is in flight: cleanup aborts it exactly once.
-    hold.set()
-    await asyncio.wait_for(conn_task, timeout=5.0)
+    async with websocket.connected(connection.handle_connection()):
+        await asyncio.wait_for(started.wait(), timeout=5)
+        websocket.incoming.put_nowait(json.dumps({"type": "input_audio_buffer.clear"}))
+        await websocket.wait_for_event("input_audio_buffer.cleared")
+        assert not _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
     assert len(aborted) == 1
     assert aborted[0].startswith("transcription")
     assert connection._transcription_task is None or connection._transcription_task.done()
     # No transcript events leak to a client that is already gone.
     assert not _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+
+
+async def _commit_vad_turn(connection, *, create_response: bool) -> None:
+    connection._turn_detector = _FakeTurnDetector(
+        [
+            TurnDetectionResult(
+                is_speech=False,
+                speech_active=False,
+                speech_stopped=True,
+                should_commit=True,
+                create_response=create_response,
+            )
+        ]
+    )
+    try:
+        await connection._dispatch_event(_parse_client_event(_audio_append(b"\x01\x02" * 100)))
+        await asyncio.wait_for(connection._transcription_queue.join(), timeout=5)
+    finally:
+        await connection._cleanup()
 
 
 @pytest.mark.asyncio
@@ -602,31 +731,13 @@ async def test_vad_committed_turn_transcribes_without_create_response() -> None:
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
-    connection._turn_detector = _FakeTurnDetector(
-        [
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                should_commit=True,
-                create_response=False,
-            )
-        ]
-    )
-
-    await connection._handle_audio_append(
-        types.InputAudioBufferAppendEvent(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
-        )
-    )
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
+    await _commit_vad_turn(connection, create_response=False)
 
     events = _sent_events(websocket)
     completed = [e for e in events if e["type"] == "conversation.item.input_audio_transcription.completed"]
     assert len(completed) == 1
     assert completed[0]["transcript"] == "hello"
+    assert not any(e["type"].startswith("response.") for e in events)
 
 
 @pytest.mark.asyncio
@@ -641,26 +752,7 @@ async def test_realtime_session_vad_commit_transcribes() -> None:
         }
     )
     await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
-    connection._turn_detector = _FakeTurnDetector(
-        [
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                should_commit=True,
-                create_response=False,
-            )
-        ]
-    )
-
-    await connection._handle_audio_append(
-        types.InputAudioBufferAppendEvent(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
-        )
-    )
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
+    await _commit_vad_turn(connection, create_response=False)
 
     completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
     assert len(completed) == 1
@@ -676,26 +768,7 @@ async def test_server_vad_committed_turn_transcribes() -> None:
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
-    connection._turn_detector = _FakeTurnDetector(
-        [
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                should_commit=True,
-                create_response=True,
-            )
-        ]
-    )
-
-    await connection._handle_audio_append(
-        types.InputAudioBufferAppendEvent(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
-        )
-    )
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
+    await _commit_vad_turn(connection, create_response=True)
 
     events = _sent_events(websocket)
     completed = [e for e in events if e["type"] == "conversation.item.input_audio_transcription.completed"]
@@ -767,7 +840,7 @@ async def test_committed_turns_snapshot_their_asr_options() -> None:
     the options it was committed under, while a later turn — committed after
     the update — uses the new ones.
     """
-    hold = asyncio.Event()
+    started = asyncio.Event()
     release_first = asyncio.Event()
 
     class _HoldFirstEngine(SimpleNamespace):
@@ -784,8 +857,9 @@ async def test_committed_turns_snapshot_their_asr_options() -> None:
 
             async def _stream():
                 if first:
+                    started.set()
                     await release_first.wait()
-                yield SimpleNamespace(outputs=[SimpleNamespace(text="t")])
+                yield make_text_omni_output(request_id=request_id, text="t", finish_reason="stop")
 
             return _stream()
 
@@ -806,25 +880,16 @@ async def test_committed_turns_snapshot_their_asr_options() -> None:
             _audio_append(b"\x05\x06" * 100),
             json.dumps({"type": "input_audio_buffer.commit"}),
         ],
-        disconnect_event=hold,
     )
     connection = _make_connection(websocket, _HoldFirstEngine())
-    conn_task = asyncio.create_task(connection.handle_connection())
+    async with websocket.connected(connection.handle_connection()):
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await websocket.wait_for_event("input_audio_buffer.committed", count=3)
+        assert connection._transcription_queue.qsize() == 2
+        release_first.set()
+        await websocket.wait_for_event("conversation.item.input_audio_transcription.completed", count=3)
 
-    def completed() -> list[dict]:
-        return _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
-
-    # Let every commit land (the worker stays held on turn A), then release.
-    assert await _wait_for(lambda: connection._transcription_queue.qsize() == 2)
-    release_first.set()
-    assert await _wait_for(lambda: len(completed()) == 3), (
-        f"not all turns completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
-    )
-    hold.set()
-    await asyncio.wait_for(conn_task, timeout=5.0)
-
-    assert len(connection.transcription_instructions) == 3
-    turn_a, turn_b, turn_c = connection.transcription_instructions
+    turn_a, turn_b, turn_c = connection.chat_handler.instructions
     assert "The language is en." in turn_a
     # B was committed under the en knobs — the later fr update does not
     # change how it transcribes.
@@ -907,10 +972,10 @@ async def test_prompt_preparation_failure_is_a_per_item_event() -> None:
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
 
-    async def _failing_prompt(tools=None, *, instructions=None, items=None, **_kwargs):
+    async def _failing_prompt(request, messages, **kwargs):
         raise RuntimeError("prompt rendering exploded")
 
-    connection._build_full_prompt = _failing_prompt
+    connection.chat_handler._preprocess_chat = _failing_prompt
     audio = base64.b64encode(b"\x01\x02" * 100).decode("ascii")
     item = types.RealtimeConversationItemUserMessage(
         type="message",

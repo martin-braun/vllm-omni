@@ -1,10 +1,12 @@
 # Qwen3-Omni: Online serving
 
-Source <https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/qwen3_omni>.
+Source
+<https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/qwen3_omni>.
 
 ## 🛠️ Installation
 
-Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/README.md)
+Please refer to
+[README.md](https://github.com/vllm-project/vllm-omni/tree/main/README.md)
 
 ## Run examples (Qwen3-Omni)
 
@@ -14,8 +16,8 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
-For a local deployment with multiple API frontend processes sharing one set
-of stage engines, add `--api-server-count`:
+For a local deployment with multiple API frontend processes sharing one set of
+stage engines, add `--api-server-count`:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
@@ -24,22 +26,35 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 
 This mode supports local EngineCore stages with one local process group per
 replica, including stages configured with multiple `num_replicas`. Headless,
-remote, diffusion, intra-replica data-parallel, and Ray stage deployments
-remain single-frontend.
+remote, diffusion, intra-replica data-parallel, and Ray stage deployments remain
+single-frontend.
 
-To reload or reset Talker or Code2Wav weights with multiple API frontends,
-set `talker_first_audio: false` in the connector's `extra` configuration at startup.
+To reload or reset Talker or Code2Wav weights with multiple API frontends, set
+`talker_first_audio: false` in the connector's `extra` configuration at startup.
 
-The default deployment configuration situated at `vllm_omni/deploy/qwen3_omni_moe.yaml` is resolved and loaded
-automatically via the model registry, obviating the necessity for the `--deploy-config` flag in standard deployment topologies.
-The bundled Qwen3-Omni setup explicitly sets `moe_backend: triton` for the Thinker and Talker stages. This keeps
-both stages on vLLM's Triton unquantized MoE path and avoids the unstable FlashInfer CUTLASS unquantized MoE path on
-some GPUs.
-Asynchronous chunk streaming is **enabled by default** within the bundled configuration.
-On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
-The default two-GPU CUDA deployment sends four codec frames in its first packet and 25 in each continuation. Code2Wav renders the first packet. The single-H200, duplex and non-CUDA profiles use the `[1, 2, 4, 8, 16, 25]` ramp. Eligible CUDA Talkers in the ramped profiles can deliver the first frame directly. See the [codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md) for platform conditions and overrides.
-The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
-All AR and generation stages use Model Runner V2.
+The default deployment configuration situated at
+`vllm_omni/deploy/qwen3_omni_moe.yaml` is resolved and loaded automatically via
+the model registry, obviating the necessity for the `--deploy-config` flag in
+standard deployment topologies. The bundled Qwen3-Omni setup explicitly sets
+`moe_backend: triton` for the Thinker and Talker stages. This keeps both stages
+on vLLM's Triton unquantized MoE path and avoids the unstable FlashInfer CUTLASS
+unquantized MoE path on some GPUs. Asynchronous chunk streaming is **enabled by
+default** within the bundled configuration. On CUDA and NPU the same file
+selects model runner v2 for all three stages. The Thinker prefix cache is
+enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled. The
+default two-GPU CUDA deployment sends four codec frames in its first packet and
+25 in each continuation. Code2Wav renders the first packet. The single-H200,
+duplex and non-CUDA profiles use the `[1, 2, 4, 8, 16, 25]` ramp. Eligible CUDA
+Talkers in the ramped profiles can deliver the first frame directly. See the
+[codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md)
+for platform conditions and overrides. The NPU Thinker and Talker use an Ascend
+model state for attention metadata while retaining Omni request lifecycle and
+M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the
+shared V2 chunk lifecycle. It runs without outer graph padding and copies audio
+to host synchronously before publishing each output. Code2Wav captures up to 32
+exact-shape NPU graphs at startup for its streaming decode windows; other shapes
+run eagerly and nothing is captured while serving. Set `enforce_eager: true` on
+stage 2 to disable them. All AR and generation stages use Model Runner V2.
 
 On B200/B300-class GPUs (SM100/SM103) with cuDNN 9.20.0, Qwen3-Omni
 automatically runs Code2Wav in FP32 when its configured precision resolves to
@@ -52,15 +67,15 @@ weight loading and CUDA Graph capture, and logs a warning at startup.
 
 The automatic guard matches **exactly cuDNN 9.20.0** (runtime version `92000`),
 the version reported in the issue. Other versions retain the configured
-precision; this is not a claim that all other versions are unaffected. The
-issue reports successful tests with 9.21.0.82 and 9.24.0.43, but NVIDIA's
+precision; this is not a claim that all other versions are unaffected. The issue
+reports successful tests with 9.21.0.82 and 9.24.0.43, but NVIDIA's
 [9.21 release notes](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.21.0/release-notes.html)
 do not explicitly identify this Conv1d numerical issue as fixed.
 
-The fallback also overrides an **explicit** BF16/FP16 stage dtype. To retain
-the requested precision, set the boolean `codec_cudnn_fp32_fallback: false`
-in the connector's `extra` settings. For example, save this as `deploy.yaml`
-and launch with `--deploy-config deploy.yaml`:
+The fallback also overrides an **explicit** BF16/FP16 stage dtype. To retain the
+requested precision, set the boolean `codec_cudnn_fp32_fallback: false` in the
+connector's `extra` settings. For example, save this as `deploy.yaml` and launch
+with `--deploy-config deploy.yaml`:
 
 ```yaml
 base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
@@ -74,25 +89,26 @@ The bundled profiles share this connector definition, so the setting reaches
 both the Code2Wav stage and the Talker's optional decoder copy. For custom
 profiles with different connectors, set it on the incoming connector used by
 each of those stages. If the two settings differ, Code2Wav decodes the entire
-stream, including the first frame. Disabling the fallback can reintroduce the reported
-audio corruption; only do so after validating your stack and decode windows.
+stream, including the first frame. Disabling the fallback can reintroduce the
+reported audio corruption; only do so after validating your stack and decode
+windows.
 
-FP32 increases Code2Wav memory use; latency depends on the selected kernels.
-The Instruct checkpoint's 216,016,577 Code2Wav parameters occupy about 412 MiB
-in BF16/FP16 and 824 MiB in FP32, an increase of 412 MiB **per decoder copy**.
-When the default profile enables Talker first-frame audio, it loads a second
-decoder copy in the Talker process. Deployments using Code2Wav for every
-frame load one copy. Activations,
-cuDNN workspace and CUDA Graph pools need additional memory; these weight-only
-figures do not establish the peak memory or that a deployment fits its budgets.
+FP32 increases Code2Wav memory use; latency depends on the selected kernels. The
+Instruct checkpoint's 216,016,577 Code2Wav parameters occupy about 412 MiB in
+BF16/FP16 and 824 MiB in FP32, an increase of 412 MiB **per decoder copy**. When
+the default profile enables Talker first-frame audio, it loads a second decoder
+copy in the Talker process. Deployments using Code2Wav for every frame load one
+copy. Activations, cuDNN workspace and CUDA Graph pools need additional memory;
+these weight-only figures do not establish the peak memory or that a deployment
+fits its budgets.
 
 For releases without this automatic fallback, the default separate Code2Wav
-stage can be run in FP32 with
-`--stage-overrides '{"2": {"dtype": "float32"}}'`.
+stage can be run in FP32 with `--stage-overrides '{"2": {"dtype": "float32"}}'`.
 
-For Thinker pipeline parallelism, configure `pipeline_parallel_size` and `devices`
-on the Thinker stage. Keep Talker and Code2Wav at `pipeline_parallel_size: 1`. The
-default asynchronous scheduling and audio chunk streaming can remain enabled.
+For Thinker pipeline parallelism, configure `pipeline_parallel_size` and
+`devices` on the Thinker stage. Keep Talker and Code2Wav at
+`pipeline_parallel_size: 1`. The default asynchronous scheduling and audio chunk
+streaming can remain enabled.
 
 To explicitly utilize a custom deployment YAML, specify the configuration path:
 
@@ -129,6 +145,32 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Thinking --omni --port 8091 \
 
 For an installed package, substitute the path to `qwen3_omni_thinking.jinja`
 inside its `vllm_omni/transformers_utils/chat_templates` directory.
+
+### Optional Realtime input transcription
+
+Qwen3-Omni can caption a committed user recording while retaining that recording
+for the answer. Captions are off by default. On an ordinary `realtime` session,
+enable them with nested `audio.input.transcription` or flat
+`input_audio_transcription`. The two spellings must agree. Name this served
+model, or omit the model and let the server use it. Leave the object out to
+preserve the current setting, or send `null` to disable captions for later
+commits only. The commits and their answers still proceed. Recognition is
+private in-process generation, not a call to `/v1/audio/transcriptions`.
+
+On native Duplex, the same-model path needs a qualifying transcription-capable
+comprehension/text stage and the ordinary in-process backend. Targeted answers
+from the retained recording are available under the default `full_history`
+policy and an explicitly configured `recent` policy, not under experimental
+`bounded_recent` or `incremental`. Native duplex input is normally the
+negotiated 16 kHz `pcm_f32le`. Session settings, commit results, and that
+targeting sequence are in
+[Optional input transcription](../../../serving/realtime_duplex_api.md#optional-input-transcription).
+
+The turn-based handler uses 24 kHz mono PCM16. It can caption with the already
+loaded conversational model when no qualifying stage is present, and it does
+not apply the native history-policy limits above. Its settings and commit
+correlation are in
+[Input processing and turn detection](../../../serving/realtime_openai_duplex_api.md#input-processing-and-turn-detection).
 
 ### Launch individual stages (stage-based CLI)
 
@@ -169,8 +211,8 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 Add `--deploy-config /path/to/deploy_config_file` to every command if you want
 to override the bundled deploy YAML.
 
-For the regular one-process launch, stage-specific CLI tuning is usually done
-with `--stage-overrides`, for example:
+For the regular one-process launch, stage-specific CLI tuning is usually done with
+`--stage-overrides`, for example:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
@@ -178,11 +220,10 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 ```
 
 To experiment with another supported MoE backend, set `moe_backend` in the
-deployment YAML for both the Thinker and Talker stages. For the stage-based
-CLI, pass `--moe-backend` directly on each stage command.
+deployment YAML for both the Thinker and Talker stages. For the stage-based CLI, pass
+`--moe-backend` directly on each stage command.
 
-For other stage settings, pass the option on that stage command. For example,
-to change its GPU memory utilization:
+For other stage settings, pass the option on that stage command. For example, to change its GPU memory utilization:
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
@@ -209,12 +250,22 @@ python openai_chat_completion_client_for_multimodal_generation.py --query-type u
 
 The Python client supports the following command-line arguments:
 
-- `--query-type` (or `-q`): Query type (default: `use_video`). Options: `text`, `use_audio`, `use_image`, `use_video`
+- `--query-type` (or `-q`): Query type (default: `use_video`). Options:
+  `text`, `use_audio`, `use_image`, `use_video`
 - `--model` (or `-m`): Model name/path (default: `Qwen/Qwen3-Omni-30B-A3B-Instruct`)
-- `--video-path` (or `-v`): Path to local video file or URL. If not provided and query-type is `use_video`, uses default video URL. Supports local file paths (automatically encoded to base64) or HTTP/HTTPS URLs. Example: `--video-path /path/to/video.mp4` or `--video-path https://example.com/video.mp4`
-- `--image-path` (or `-i`): Path to local image file or URL. If not provided and query-type is `use_image`, uses default image URL. Supports local file paths (automatically encoded to base64) or HTTP/HTTPS URLs and common image formats: JPEG, PNG, GIF, WebP. Example: `--image-path /path/to/image.jpg` or `--image-path https://example.com/image.png`
-- `--audio-path` (or `-a`): Path to local audio file or URL. If not provided and query-type is `use_audio`, uses default audio URL. Supports local file paths (automatically encoded to base64) or HTTP/HTTPS URLs and common audio formats: MP3, WAV, OGG, FLAC, M4A. Example: `--audio-path /path/to/audio.wav` or `--audio-path https://example.com/audio.mp3`
-- `--prompt` (or `-p`): Custom text prompt/question. If not provided, uses default prompt for the selected query type. Example: `--prompt "What are the main activities shown in this video?"`
+- `--video-path` (or `-v`): Path to local video file or URL. If not provided and query-type is `use_video`,
+  uses default video URL. Supports local file paths (automatically encoded to base64) or HTTP/HTTPS URLs.
+  Example: `--video-path /path/to/video.mp4` or `--video-path https://example.com/video.mp4`
+- `--image-path` (or `-i`): Path to local image file or URL. If not provided and query-type is `use_image`,
+  uses default image URL. Supports local file paths (automatically encoded to base64) or HTTP/HTTPS URLs
+  and common image formats: JPEG, PNG, GIF, WebP.
+  Example: `--image-path /path/to/image.jpg` or `--image-path https://example.com/image.png`
+- `--audio-path` (or `-a`): Path to local audio file or URL. If not provided and query-type is `use_audio`,
+  uses default audio URL. Supports local file paths (automatically encoded to base64) or HTTP/HTTPS URLs
+  and common audio formats: MP3, WAV, OGG, FLAC, M4A.
+  Example: `--audio-path /path/to/audio.wav` or `--audio-path https://example.com/audio.mp3`
+- `--prompt` (or `-p`): Custom text prompt/question. If not provided, uses default prompt for the selected query type.
+  Example: `--prompt "What are the main activities shown in this video?"`
 
 For example, to use a local video file with custom prompt:
 
@@ -233,12 +284,14 @@ bash run_curl_multimodal_generation.sh use_image
 
 ## Modality control
 
-You can control output modalities to specify which types of output the model should generate. This is useful when you only need text output and want to skip audio generation stages for better performance.
+You can control output modalities to specify which types of output the model
+should generate. This is useful when you only need text output and want to skip
+audio generation stages for better performance.
 
 ### Supported modalities
 
 | Modalities | Output |
-| ------------ | -------- |
+| ---------- | ------ |
 | `["text"]` | Text only |
 | `["audio"]` | Audio only |
 | `["text", "audio"]` | Text + Audio |
@@ -293,7 +346,7 @@ client = OpenAI(base_url="http://localhost:8091/v1", api_key="EMPTY")
 response = client.chat.completions.create(
     model="Qwen/Qwen3-Omni-30B-A3B-Instruct",
     messages=[{"role": "user", "content": "Describe vLLM in brief."}],
-    modalities=["text"]
+    modalities=["text"],
 )
 print(response.choices[0].message.content)
 ```
@@ -308,16 +361,19 @@ client = OpenAI(base_url="http://localhost:8091/v1", api_key="EMPTY")
 response = client.chat.completions.create(
     model="Qwen/Qwen3-Omni-30B-A3B-Instruct",
     messages=[{"role": "user", "content": "Describe vLLM in brief."}],
-    modalities=["text", "audio"]
+    modalities=["text", "audio"],
 )
 # Text and audio are merged into a single choice
 print(response.choices[0].message.content)  # Text response
-print(response.choices[0].message.audio)    # Audio response
+print(response.choices[0].message.audio)  # Audio response
 ```
 
 ## Streaming Output
 
-If you want to enable streaming output, please set the argument as below. The final output will be obtained just after generated by corresponding stage. We support both text streaming output and audio streaming output. Other modalities can output normally.
+If you want to enable streaming output, please set the argument as below. The
+final output will be obtained just after generated by corresponding stage. We
+support both text streaming output and audio streaming output. Other modalities
+can output normally.
 
 ```bash
 python openai_chat_completion_client_for_multimodal_generation.py \
@@ -328,6 +384,7 @@ python openai_chat_completion_client_for_multimodal_generation.py \
 ## Run Local Web UI Demo
 
 !!! note "Gradio is an optional dependency"
+
     The Gradio demo requires the `[demo]` extras. Install them first:
 
     ```bash
@@ -392,12 +449,13 @@ In a separate terminal:
 python gradio_demo.py --model Qwen/Qwen3-Omni-30B-A3B-Instruct --api-base http://localhost:8091/v1 --port 7861
 ```
 
-Then open `http://localhost:7861/` on your local browser to interact with the web UI.
+Then open `http://localhost:7861/` on your local browser to interact with the
+web UI.
 
 The gradio script supports the following arguments:
 
 - `--model`: Model name/path (should match the server model)
-- `--api-base`: Base URL for the vLLM API server (default: <http://localhost:8091/v1>)
+- `--api-base`: Base URL for the vLLM API server (default: http://localhost:8091/v1)
 - `--ip`: Host/IP for Gradio server (default: 127.0.0.1)
 - `--port`: Port for Gradio server (default: 7861)
 - `--share`: Share the Gradio demo publicly (creates a public link)
@@ -405,9 +463,9 @@ The gradio script supports the following arguments:
 ## DFlash Thinker decoding
 
 DFlash runs on the Thinker. Talker and Code2Wav use their ordinary execution
-paths. Native MRv2 resumable speech uses the standard Qwen3-Omni pipeline
-with `async_chunk: true`, `async_scheduling: false` on AR stages, Thinker
-prefix caching disabled, and `pipeline_parallel_size: 1`. The
+paths. Native MRv2 resumable speech uses the standard Qwen3-Omni pipeline with
+`async_chunk: true`, `async_scheduling: false` on AR stages, Thinker prefix
+caching disabled, and `pipeline_parallel_size: 1`. The
 `qwen3_omni_moe_resumable` pipeline provides scheduler-managed chunk transfer
 with MRv2. Model Runner V1 has been removed.
 
@@ -415,51 +473,53 @@ For DFlash speech, set stage 0 `enforce_eager: true` and
 `speculative_config.enforce_eager: true` for eager target and drafter execution.
 CUDA Graph DFlash speech has an unresolved generated-speech ASR regression.
 
-The native resumable implementation was validated with vLLM 0.33.0 using
-Thinker TP1 and TP2. The current main uses vLLM 0.34, so those hardware
-results require revalidation on the updated runtime. See the
-[validation report](../../../design/qwen3_omni_dflash_validation.md)
-for the measured configurations and quality limitations.
+The native resumable implementation was validated with vLLM 0.33.0 using Thinker TP1 and TP2.
+The current main uses vLLM 0.34, so those hardware results require revalidation on the updated runtime.
+See the [validation report](../../../design/qwen3_omni_dflash_validation.md) for the measured configurations and quality limitations.
 
-For audiovisual speech requests, the Talker context must accommodate the
-user-turn rows transferred from the Thinker. A 60-second Daily-Omni video can
-produce roughly 14,000 prompt tokens. Set stage 1 `max_model_len: 32768`
-when testing the full dataset. The `max_num_batched_tokens` setting controls
-prefill chunk size, while `max_model_len` bounds each request's total context.
-A ready stage input exceeding that stage's context limit ends with a
-request-local error containing the prompt length and configured limit.
+For audiovisual speech requests, the Talker context must accommodate the user-turn rows transferred from the Thinker.
+A 60-second Daily-Omni video can produce roughly 14,000 prompt tokens. Set stage 1 `max_model_len: 32768` when testing the full dataset.
+The `max_num_batched_tokens` setting controls prefill chunk size, while `max_model_len` bounds each request's total context.
+A ready stage input exceeding that stage's context limit ends with a request-local error containing the prompt length and configured limit.
 
 ## Other Thinker speculation with async_chunk
 
-With `async_chunk: true`, speech supports DFlash and `ngram_gpu` on the
-Thinker. `ngram_gpu` forwards each step's accepted tokens to the Talker through
-the same committed-span path as DFlash, for turn-mode requests only.
-Initialization rejects other methods, and `ngram_gpu` with
-`session_mode=duplex`, before loading Thinker weights. Disable `async_chunk`
-to use other methods.
+With `async_chunk: true`, speech supports DFlash and `ngram_gpu` on the Thinker.
+`ngram_gpu` forwards each step's accepted tokens to the Talker through the same committed-span path as DFlash, for turn-mode requests only.
+Initialization rejects other methods, and `ngram_gpu` with `session_mode=duplex`, before loading Thinker weights.
+Disable `async_chunk` to use other methods.
 
 ## Example materials
 
 ??? abstract "gradio_demo.py"
-    ``````py
+
+    ```py
     --8<-- "examples/online_serving/qwen3_omni/gradio_demo.py"
-    ``````
+    ```
+
 ??? abstract "openai_chat_completion_client_for_multimodal_generation.py"
-    ``````py
+
+    ```py
     --8<-- "examples/online_serving/qwen3_omni/openai_chat_completion_client_for_multimodal_generation.py"
-    ``````
+    ```
+
 ??? abstract "qwen3_omni_moe_thinking.yaml"
-    ``````yaml
+
+    ```yaml
     --8<-- "vllm_omni/deploy/qwen3_omni_moe_thinking.yaml"
-    ``````
+    ```
+
 ??? abstract "run_curl_multimodal_generation.sh"
-    ``````sh
+
+    ```sh
     --8<-- "examples/online_serving/qwen3_omni/run_curl_multimodal_generation.sh"
-    ``````
+    ```
+
 ??? abstract "run_gradio_demo.sh"
-    ``````sh
+
+    ```sh
     --8<-- "examples/online_serving/qwen3_omni/run_gradio_demo.sh"
-    ``````
+    ```
 
 DFlash currently supports turn-mode requests only. Qwen3-Omni initialization
 rejects `session_mode=duplex` with DFlash before loading Thinker weights; use

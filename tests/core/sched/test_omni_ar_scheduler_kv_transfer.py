@@ -17,14 +17,15 @@ from vllm_omni.outputs import OmniModelRunnerOutput
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _omit_flags(*, force_kv_transfer: bool) -> tuple[bool, bool, dict]:
+def _omit_flags(*, force_kv_transfer: bool, stage_id: int = 0) -> tuple[bool, bool, dict]:
     tagged = apply_omni_final_stage_metadata(
         make_engine_core_request(),
-        final_stage_id=0,
+        final_stage_id=stage_id,
         force_kv_transfer=force_kv_transfer,
     )
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
     scheduler._omits_kv_transfer_cache = {}
+    scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=stage_id))
     request = SimpleNamespace(
         request_id="req",
         additional_information=tagged.additional_information,
@@ -35,8 +36,9 @@ def _omit_flags(*, force_kv_transfer: bool) -> tuple[bool, bool, dict]:
     return omits_kv, omits_chunk, metadata
 
 
-def test_stage_zero_request_omits_kv_transfer():
-    omits_kv, omits_chunk, metadata = _omit_flags(force_kv_transfer=False)
+@pytest.mark.parametrize("stage_id", [0, 2])
+def test_terminal_stage_omits_transfer(stage_id):
+    omits_kv, omits_chunk, metadata = _omit_flags(force_kv_transfer=False, stage_id=stage_id)
 
     assert omits_kv
     assert omits_chunk
@@ -98,6 +100,7 @@ def _run_finished_save_step(mocker, request, *, inter_stage_outputs=None):
     adapter._confirmed_num_computed_tokens.return_value = 1
 
     sched = mocker.MagicMock()
+    sched.vllm_config.model_config.stage_id = 0
     sched.grammar_compile_error_reqs = {}
     sched.requests = {request.request_id: request}
     sched.perf_metrics = None
